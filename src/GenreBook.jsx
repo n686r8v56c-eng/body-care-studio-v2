@@ -208,7 +208,10 @@ export default function GenreBook({area,userId}){
  useEffect(()=>()=>clearTimeout(holdTimer.current),[]);
  useEffect(()=>{setState(read(storageKey,isCoreBook(area)));setModal(null)},[storageKey]);
  const save=fn=>setState(prev=>{const next=fn(prev);try{localStorage.setItem(storageKey,JSON.stringify(next))}catch{alert('저장 공간이 부족해.')}return next});
- const folders=state.folders?.length?state.folders:['Korea','China'],folder=folders.includes(state.folder)?state.folder:folders[0];
+ const rawFolders=state.folders?.length?state.folders:['Korea','China'];
+ const starOrder=['침대','벽','발','림프'];
+ const folders=area==='my-sequence-star'?[...starOrder.filter(f=>rawFolders.includes(f)),...rawFolders.filter(f=>!starOrder.includes(f))]:rawFolders;
+ const folder=folders.includes(state.folder)?state.folder:folders[0];
  const coreBook=isCoreBook(area);
  const middleFolders=coreBook?middlesFor(state,folder):[],middle=coreBook?selectedMiddle(state,folder):undefined;
  const scope=coreBook?subScope(folder,middle):folder;

@@ -165,6 +165,13 @@ const ensureBedUpperOrder=(p,key)=>{
  const next=[...order.filter(name=>names.includes(name)),...names.filter(name=>!order.includes(name))];
  return next.every((name,i)=>name===names[i])?p:{...p,subfolders:{...p.subfolders,[scope]:next}};
 };
+// Add Inbox at the front of My Sequence > Fascia without changing board keys.
+const ensureFasciaInbox=(p,key)=>{
+ if(!key.endsWith(':my-sequence-fascia'))return p;
+ const folders=p.folders||[];
+ if(folders[0]==='Inbox')return p;
+ return {...p,folders:['Inbox',...folders.filter(name=>name!=='Inbox')]};
+};
 const read=(key,core=false)=>{
  try{
   const p=migrate(JSON.parse(localStorage.getItem(key)||'null')||fresh());
@@ -175,7 +182,7 @@ const read=(key,core=false)=>{
   const upper=ensureUpperBasics(withoutBasic,key);
   const sideLying=ensureSideLying(upper,key);
   const bridge=ensureBridge(sideLying,key);
-  return ensureBedUpperOrder(ensureAnkleYogaBlock(ensureBigToeLift(ensureDeadBug(bridge,key),key),key),key);
+  return ensureFasciaInbox(ensureBedUpperOrder(ensureAnkleYogaBlock(ensureBigToeLift(ensureDeadBug(bridge,key),key),key),key),key);
  }catch{return core?migrateCore(migrate(fresh())):fresh()}
 };
 const youtubeId=raw=>{try{const u=new URL(String(raw||'').trim());const host=u.hostname.toLowerCase();const parts=u.pathname.split('/').filter(Boolean);const id=host==='youtu.be'?parts[0]:['youtube.com','www.youtube.com','m.youtube.com','music.youtube.com','www.youtube-nocookie.com'].includes(host)?(u.searchParams.get('v')||(['shorts','embed','live'].includes(parts[0])?parts[1]:'')):'';return id&&id.length===11&&Array.from(id).every(ch=>'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'.includes(ch))?id:''}catch{return ''}};

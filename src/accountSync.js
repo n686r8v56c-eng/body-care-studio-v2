@@ -1,0 +1,317 @@
+const table = 'flow_account_records_v1';
+const bucket = 'flow-account-files-v1';
+const changeEvent = 'flow-account-record-change';
+
+export function accountRecordChanged() {
+  window.dispatchEvent(new Event(changeEvent));
+}
+
+export function watchAccountTransaction(transaction) {
+  if (transaction.mode === 'readwrite') transaction.addEventListener('complete', accountRecordChanged);
+  return transaction;
+}
+
+const removalKey = (db, store, key) => 'beauty-account-removal:' + JSON.stringify([db, store, key]);
+
+export function deleteAccountRecord(store, key) {
+  const transaction = store.transaction;
+  const marker = removalKey(transaction.db.name, store.name, key);
+  transaction.addEventListener('complete', () => {
+    try { localStorage.setItem(marker, crypto.randomUUID()); }
+    catch (error) { console.warn('Account removal:', error.message); }
+    accountRecordChanged();
+  }, { once: true });
+  return store.delete(key);
+}
+
+export function readAccountRemoval(db, store, key) {
+  const marker = removalKey(db, store, key);
+  const token = localStorage.getItem(marker);
+  return token && (() => {
+    if (localStorage.getItem(marker) === token) localStorage.removeItem(marker);
+  });
+}
+
+export function storeAccountPreference(key, value) {
+  if (localStorage.getItem(key) !== value) {
+    localStorage.setItem(key, value);
+    accountRecordChanged();
+  }
+}
+
+const encoder = new TextEncoder();
+async function digest(bytes) {
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+}
+const fingerprint = value => digest(encoder.encode(JSON.stringify(value)));
+
+function checked(result) {
+  if (result.error) throw new Error(result.error.message);
+  return result.data;
+}
+
+function files(client, user, namespace) {
+  const storage = client.storage.from(bucket);
+  const known = new Set();
+  function path(hash) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('저장된 파일 주소가 올바르지 않아요.');
+    return user + '/' + namespace + '/' + hash;
+  }
+  return {
+    async pack(value, pending) {
+      if (value instanceof Blob || (typeof value === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(value))) {
+        const dataUrl = typeof value === 'string';
+        const blob = dataUrl ? await (await fetch(value)).blob() : value;
+        const hash = await digest(await blob.arrayBuffer());
+        if (!known.has(hash)) pending.set(hash, blob);
+        const encoded = { flowFile: hash, format: dataUrl ? 'data-url' : 'blob', mime: blob.type };
+        if (typeof File !== 'undefined' && blob instanceof File) {
+          encoded.filename = blob.name;
+          encoded.lastModified = blob.lastModified;
+        }
+        return encoded;
+      }
+      if (Array.isArray(value)) return Promise.all(value.map(entry => this.pack(entry, pending)));
+      if (value && typeof value === 'object') {
+        const entries = [];
+        for (const key of Object.keys(value).sort()) {
+          if (value[key] !== undefined) entries.push([key, await this.pack(value[key], pending)]);
+        }
+        return Object.fromEntries(entries);
+      }
+      return value ?? null;
+    },
+    async upload(pending) {
+      for (const [hash, blob] of pending) {
+        if (known.has(hash)) continue;
+        const { error } = await storage.upload(path(hash), blob, { contentType: blob.type || 'application/octet-stream', upsert: false });
+        if (error && !['409', 'Duplicate', 'ResourceAlreadyExists'].includes(String(error.statusCode || error.status || error.error || error.code))) throw error;
+        known.add(hash);
+      }
+    },
+    async unpack(value) {
+      if (value?.flowFile && ['blob', 'data-url'].includes(value.format)) {
+        const downloaded = checked(await storage.download(path(value.flowFile)));
+        const blob = downloaded.type === value.mime ? downloaded : new Blob([downloaded], { type: value.mime });
+        known.add(value.flowFile);
+        if (value.format === 'blob') {
+          return typeof File !== 'undefined' && typeof value.filename === 'string'
+            ? new File([blob], value.filename, { type: value.mime, lastModified: value.lastModified })
+            : blob;
+        }
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+      }
+      if (Array.isArray(value)) return Promise.all(value.map(entry => this.unpack(entry)));
+      if (value && typeof value === 'object') {
+        const entries = [];
+        for (const [key, child] of Object.entries(value)) entries.push([key, await this.unpack(child)]);
+        return Object.fromEntries(entries);
+      }
+      return value;
+    }
+  };
+}
+
+export function createAccountSync({ client, user, namespace, device, onStatus, onRestored }) {
+  const prefix = namespace + ':';
+  const markersKey = 'flow-account-baseline:' + prefix + user;
+  const media = files(client, user, namespace);
+  let stopped = false, timer, tail = Promise.resolve();
+  let retryTimer, activity = 0;
+  const conflictPrefix = namespace + '-conflict:';
+  let lastStatus = 'loading';
+  const halfSecond = 550;
+
+  function show(kind) {
+    if (!stopped) {
+      lastStatus = kind;
+      onStatus(kind);
+    }
+    return kind;
+  }
+
+  function markers() {
+    try { return new Map(Object.entries(JSON.parse(localStorage.getItem(markersKey) || '{}'))); }
+    catch { return new Map(); }
+  }
+
+  async function remoteRows() {
+    const rows = [];
+    while (true) {
+      let query = client.from(table).select('record_key,payload,revision')
+        .eq('user_id', user).like('record_key', prefix + '%')
+        .order('record_key').limit(200);
+      if (rows.length) query = query.gt('record_key', rows.at(-1).record_key);
+      const page = checked(await query);
+      rows.push(...page);
+      if (page.length < 200) return rows;
+    }
+  }
+
+  async function archiveConflict(key, hash, value, pending) {
+    await media.upload(pending);
+    const recordKey = conflictPrefix + await fingerprint([key, hash]);
+    const result = await client.from(table).insert({
+      user_id: user, record_key: recordKey, payload: { key, hash, value }
+    });
+    if (result.error?.code !== '23505') checked(result);
+  }
+
+  async function sync(pull, canRestore) {
+    if (stopped) return lastStatus;
+    if (navigator.onLine === false) return show('pending');
+    const startActivity = activity;
+    const allowRestore = () => !stopped && canRestore() && activity === startActivity;
+    const local = await device.read();
+    if (stopped) return lastStatus;
+    const baseline = markers();
+    const rows = await remoteRows();
+    if (stopped) return lastStatus;
+
+    const remote = new Map(rows.map(row => [row.payload.key, row]));
+    const keys = new Set([...local.keys(), ...remote.keys(), ...baseline.keys()]);
+    const changes = [];
+    const acknowledged = [];
+    let conflict = false, refresh = false;
+
+    const incomplete = pull ? new Set() : (device.incomplete?.(local) || new Set());
+    const isImage = key => key.startsWith('["genre-image"') || key.startsWith('["safe-image"');
+    for (const key of [...keys].sort((a,b) => Number(isImage(b)) - Number(isImage(a)))) {
+      if (incomplete.has(key)) continue;
+      if (stopped) return lastStatus;
+      const recordKey = prefix + await fingerprint(key);
+      const current = remote.get(key);
+      if (current && current.record_key !== recordKey) throw new Error('계정 기록 주소가 일치하지 않아요.');
+      const previous = baseline.get(key);
+      const removal = device.removal?.(key);
+      if (pull && (!current || removal)) continue;
+      const pending = new Map();
+      const value = local.has(key) ? await media.pack(local.get(key), pending) : null;
+      const missing = !local.has(key);
+      const localMark = missing ? null : await fingerprint(value);
+      const serverMark = current?.payload?.deleted ? null : current?.payload?.hash ?? null;
+
+      if (localMark === serverMark) {
+        if (!pull && removal) acknowledged.push(removal);
+        if (localMark === null) baseline.delete(key);
+        else baseline.set(key, localMark);
+      } else if ((missing && !removal) || localMark === previous) {
+        if (!pull || !allowRestore()) { refresh = true; continue; }
+        const restored = serverMark === null ? undefined : await media.unpack(current.payload.value);
+        changes.push([key, restored]);
+        if (serverMark === null) baseline.delete(key);
+        else baseline.set(key, serverMark);
+      } else if (pull) {
+        continue;
+      } else if (!current || serverMark === previous) {
+        await media.upload(pending);
+        if (stopped) return lastStatus;
+        const payload = { key, hash: localMark, deleted: missing, value };
+        if (current) {
+          const updated = checked(await client.from(table).update({ payload })
+            .eq('user_id', user).eq('record_key', recordKey).eq('revision', current.revision)
+            .select('revision').maybeSingle());
+          if (!updated) { await archiveConflict(key, localMark, value, pending); conflict = true; continue; }
+        } else {
+          const result = await client.from(table).insert({ user_id: user, record_key: recordKey, payload });
+          if (result.error?.code === '23505') { await archiveConflict(key, localMark, value, pending); conflict = true; continue; }
+          checked(result);
+        }
+        if (removal) acknowledged.push(removal);
+        if (missing) baseline.delete(key);
+        else baseline.set(key, localMark);
+      } else {
+        await archiveConflict(key, localMark, value, pending);
+        conflict = true;
+      }
+    }
+
+    if (stopped) return lastStatus;
+    if (pull && !allowRestore()) return show('refresh');
+    if (changes.length) {
+      await device.apply(changes,false,allowRestore);
+      if (!allowRestore()) return show('refresh');
+      onRestored?.();
+    }
+    localStorage.setItem(markersKey, JSON.stringify(Object.fromEntries(baseline)));
+    for (const acknowledge of acknowledged) acknowledge();
+    return show(pull || activity !== startActivity ? 'saving' : conflict ? 'conflict' : incomplete.size ? 'incomplete' : refresh ? 'refresh' : 'saved');
+  }
+
+  function run(pull, canRestore = () => false) {
+    if (stopped) return Promise.resolve(lastStatus);
+    clearTimeout(retryTimer);
+    const next = tail.then(() => sync(pull, canRestore)).catch(error => {
+      console.warn('Account sync:', error.message);
+      return show('pending');
+    });
+    tail = next;
+    next.then(status => {
+      if (!stopped && status === 'pending' && navigator.onLine !== false) {
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => run(false), 30000);
+      }
+    });
+    return next;
+  }
+
+  function schedule() {
+    if (stopped) return;
+    clearTimeout(timer);
+    show('saving');
+    timer = setTimeout(() => run(false), halfSecond);
+  }
+  function onChange() { activity += 1; schedule(); }
+  function onVisible() {
+    if (document.visibilityState === 'visible') schedule();
+  }
+  function onStorage(event) {
+    if (event.key !== markersKey && !event.key?.startsWith('flow-account-baseline:')) onChange();
+  }
+  window.addEventListener(changeEvent, onChange);
+  window.addEventListener('online', schedule);
+  window.addEventListener('storage', onStorage);
+  document.addEventListener('visibilitychange', onVisible);
+
+  return {
+    async start(canRestore) {
+      const status = await run(true, canRestore);
+      if (status !== 'pending') schedule();
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      clearTimeout(retryTimer);
+      window.removeEventListener(changeEvent, onChange);
+      window.removeEventListener('online', schedule);
+      window.removeEventListener('storage', onStorage);
+      document.removeEventListener('visibilitychange', onVisible);
+    }
+  };
+}
+
+export const accountSyncLabel = {
+  loading: '계정 기록 확인 중…',
+  saving: '계정에 저장 중…',
+  saved: '계정 저장 완료',
+  pending: '계정 연결 실패 · 기기에 보관됨',
+  conflict: '다른 기기의 변경과 겹쳐 두 버전을 계정에 보관했어요',
+  incomplete: '이 기기에서 원본을 찾을 수 없는 사진이 있어요',
+  refresh: '다른 기기 변경 있음 · 다시 열면 적용'
+};
+
+export const compactAccountSyncLabel = {
+  loading: '계정 확인 중',
+  saving: '백업 중',
+  saved: '백업 완료',
+  pending: '백업 대기',
+  conflict: '두 버전 보관',
+  incomplete: '일부 사진 확인 필요',
+  refresh: '새 기록 있음'
+};

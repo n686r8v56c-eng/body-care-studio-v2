@@ -1,3 +1,7 @@
+import { exportBodyBackup, importBodyBackup, readPracticeEntries } from './bodyBackup.js';
+import { accountRecordChanged, accountSyncLabel, compactAccountSyncLabel, storeAccountPreference } from './accountSync.js';
+import { bodyAccountDevice } from './accountDevice.js';
+import { useAccountSync } from './useAccountSync.js';
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {normalizeVideoIds} from './videoLimits.js';
 import CareLibrary,{seedBodyCatalog,LEG_STRETCH_SEED} from './CareLibrary.jsx';
@@ -708,7 +712,9 @@ export default function App(){
  const [expanded,setExpanded]=useState(null),[activeVideo,setActiveVideo]=useState({}),[videoDraft,setVideoDraft]=useState('');
  const [notice,setNotice]=useState(''),[sync,setSync]=useState(db?'로그인 대기':'기기 저장'),[saving,setSaving]=useState(false);
  const uploaded=useRef(null),importInput=useRef(null),loadedUser=useRef(null),saveVersion=useRef(0),serverBaseline=useRef(null),blockedSave=useRef(false);
+ const [backupBusy,setBackupBusy]=useState(false),[importRevision,setImportRevision]=useState(0);
  const userId=session?.user?.id;
+ const account=useAccountSync(db,userId,'body-v2',bodyAccountDevice);
  const localKey=userId?KEY+'-'+userId:KEY;
  const timerPreferenceKey='body-care-last-timer-kind:'+String(userId||'guest')+':'+area;
  const timerKinds=area==='face'?[{id:'face',name:'Face'},{id:'voice',name:'Voice'}]:[{id:'circulation',name:'순환'},{id:'strength',name:'근력'},{id:'gym',name:'헬스'}];
@@ -716,7 +722,7 @@ export default function App(){
  const selectTimerKind=kind=>{
   if(stopwatchRunning){flushStopwatch();stopwatchCategory.current=kind}
   setTimerKind(kind);
-  try{localStorage.setItem(timerPreferenceKey,kind)}catch{}
+  try{storeAccountPreference(timerPreferenceKey,kind)}catch{}
  };
  useEffect(()=>{
   try{const kind=localStorage.getItem(timerPreferenceKey);setTimerKind(timerKinds.some(x=>x.id===kind)?kind:timerKinds[0].id)}
@@ -817,16 +823,7 @@ export default function App(){
      const {error}=await db.rpc('migrate_body_care_practice_logs',{p_logs:legacy});
      if(error)throw error;
     }
-    const rows=[];
-    for(let offset=0;;offset+=1000){
-     const {data:page,error}=await db.from('body_care_practice_logs')
-      .select('entry_key,practice_date,category,duration_seconds').eq('user_id',userId)
-      .order('practice_date',{ascending:false}).order('entry_key',{ascending:true})
-      .range(offset,offset+999);
-     if(error)throw error;
-     rows.push(...(page||[]));
-     if(!page||page.length<1000)break;
-    }
+    const rows=await readPracticeEntries(db,userId);
     if(!live)return;
     const storedKeys=new Set((rows||[]).map(x=>x.entry_key));
     const notSaved=read(practiceQueueKey,[]).filter(x=>!storedKeys.has(x.entry_key));
@@ -841,7 +838,7 @@ export default function App(){
    }
   })();
   return()=>{live=false};
- },[loaded,userId,legacyPracticeSignature]);
+ },[loaded,userId,legacyPracticeSignature,importRevision]);
  useEffect(()=>{
   if(!userId||practiceStorage!=='sql')return;
   const resume=()=>drainPracticeQueue();
@@ -945,12 +942,24 @@ export default function App(){
   update(d=>{d.items.find(x=>x.id===item.id).videos.splice(index,1)});
   setActiveVideo(a=>({...a,[item.id]:0}));
  };
- const makeBackup=()=>{const stamp=new Date().toISOString().replace(/[-:]/g,'').slice(0,13);download('body-care-studio-'+stamp+'.json',{format:'body-care-studio-v1',exportedAt:new Date().toISOString(),...data});show('JSON 백업 다운로드 완료');};
+ const makeBackup=async()=>{
+  if(backupBusy)return;
+  setBackupBusy(true);
+  show('모든 장르의 기록과 사진을 모으는 중이에요.');
+  try{
+   const backup=await exportBodyBackup(db,userId,data,read(practiceQueueKey,[]));
+   download('body-care-studio-'+new Date().toISOString().slice(0,10)+'.json',backup);
+   show('북과 사진을 포함한 백업 다운로드 완료');
+  }catch(e){show('백업 파일 생성 실패: '+e.message)}
+  finally{setBackupBusy(false)}
+ };
  const importBackup=async file=>{
-  if(!file)return;
+  if(!file||backupBusy)return;
+  setBackupBusy(true);
   try{const raw=JSON.parse(await file.text());if(!['body-care-studio-v1','body-care-studio-v2'].includes(raw.format)||!Array.isArray(raw.items))throw new Error('Body Care Studio 백업 파일이 아니야.');
    const incoming=normalize(raw);
    if(!confirm('백업 항목을 현재 목록에 병합할까? 같은 ID 항목은 현재 값을 유지해.'))return;
+   const kept=raw.deviceBackup?await importBodyBackup(db,userId,raw.deviceBackup):0;
    update(d=>{const existing=new Set(d.items.map(x=>x.id));for(const row of incoming.items)if(!existing.has(row.id))d.items.push(row);d.levelNames={...incoming.levelNames,...d.levelNames};d.groupNames={...incoming.groupNames,...d.groupNames};d.routines=[...(d.routines||[]),...incoming.routines.filter(r=>!(d.routines||[]).some(existing=>existing.id===r.id))];d.coreTechniques=[...(d.coreTechniques||[]),...incoming.coreTechniques.filter(t=>!(d.coreTechniques||[]).some(existing=>existing.id===t.id))];d.coreYogaTechniques=[...(d.coreYogaTechniques||[]),...incoming.coreYogaTechniques.filter(t=>!(d.coreYogaTechniques||[]).some(existing=>existing.id===t.id))];d.coreRoutines=[...(d.coreRoutines||[]),...incoming.coreRoutines.filter(t=>!(d.coreRoutines||[]).some(existing=>existing.id===t.id))];d.coreLogs=[...(d.coreLogs||[]),...incoming.coreLogs.filter(t=>!(d.coreLogs||[]).some(existing=>existing.id===t.id))];
     d.studios=d.studios||{};
     for(const key of regionalStudioAreas){
@@ -959,11 +968,17 @@ export default function App(){
      d.studios[key]={techniques:merge(current.techniques||[],source.techniques||[]),yogaTechniques:merge(current.yogaTechniques||[],source.yogaTechniques||[]),routines:merge(current.routines||[],source.routines||[]),logs:merge(current.logs||[],source.logs||[])};
     }
     for(const entry of incoming.practiceLogs){if(!d.practiceLogs.some(x=>x.date===entry.date))d.practiceLogs.push(entry)}
+    d.archivedGenres=[...new Set([...(d.archivedGenres||[]),...incoming.archivedGenres])];
+    const bodyDays=new Set((d.bodyPracticeLogs||[]).map(x=>x.date+"|"+x.area));
+    d.bodyPracticeLogs=[...(d.bodyPracticeLogs||[]),...incoming.bodyPracticeLogs.filter(x=>!bodyDays.has(x.date+"|"+x.area))];
     d.workoutLog=mergeWorkout(d.workoutLog,incoming.workoutLog);const currentWeight=normalizeWeight(d.weightTracker);const importedWeight=normalizeWeight(incoming.weightTracker);d.weightTracker=normalizeWeight({...currentWeight,goal:currentWeight.goal??importedWeight.goal,records:[...importedWeight.records,...currentWeight.records]});
     d.dashboardChecks={...(incoming.dashboardChecks||{}),...(d.dashboardChecks||{})};
     d.dashboardVideos=[...new Map([...(d.dashboardVideos||[]),...(incoming.dashboardVideos||[])].map(x=>[x.videoId,x])).values()];});
-   show('백업 가져오기 완료');
+   setImportRevision(n=>n+1);
+   accountRecordChanged();
+   show(kept?'가져오기 완료 · 겹치는 북과 사진은 현재 기록 유지':'백업 가져오기 완료');
   }catch(e){show('가져오기 실패: '+e.message)}
+  finally{setBackupBusy(false)}
  };
  const archivedGenres=normalizeArchivedGenres(data.archivedGenres);
  const visibleGenres=areas.filter(a=>!archivedGenres.includes(a.id));
@@ -973,17 +988,18 @@ export default function App(){
  const changeGenreArchive=(id,hide)=>{if(!loaded||blockedSave.current)return;if(hide&&visibleGenres.length<=1)return;if(hide&&!confirm(areas.find(a=>a.id===id).name+' 장르를 보관할까요? 기존 기록은 유지됩니다.'))return;update(d=>{const current=normalizeArchivedGenres(d.archivedGenres);d.archivedGenres=hide?normalizeArchivedGenres([...current,id]):current.filter(x=>x!==id)});if(hide&&area===id)switchGenre(visibleGenres.find(a=>a.id!==id).id)};
  if(!authReady)return <div className="loading">로그인 확인 중…</div>;
  if(db&&!session)return <Auth message={notice}/>;
- if(!loaded)return <div className="loading">내 목록 불러오는 중…</div>;
+ if(!loaded||(db&&userId&&!account.ready))return <div className="loading">내 목록 불러오는 중…</div>;
  return <div className="app">
   <header className="header"><div className="brand"><span className="symbol">✦</span><div><strong>BODY CARE</strong></div></div>
    <div className="header-right">
-    <button type="button" className="icon-btn" title="전체 JSON 다운로드" aria-label="전체 JSON 다운로드" onClick={makeBackup}><Download size={17}/></button>
-    <button type="button" className="icon-btn" title="전체 JSON 가져오기" aria-label="전체 JSON 가져오기" onClick={()=>importInput.current?.click()}><Upload size={17}/></button>
+    <button type="button" className="icon-btn" title="전체 JSON 다운로드" aria-label="전체 JSON 다운로드" disabled={backupBusy} onClick={makeBackup}><Download size={17}/></button>
+    <button type="button" className="icon-btn" title="전체 JSON 가져오기" aria-label="전체 JSON 가져오기" disabled={backupBusy} onClick={()=>importInput.current?.click()}><Upload size={17}/></button>
     <input ref={importInput} type="file" accept=".json,application/json" className="sr-only" tabIndex={-1} onChange={e=>{const file=e.target.files?.[0];e.target.value='';importBackup(file)}}/>
     {db&&<button type="button" className="icon-btn" aria-label="로그아웃" title="로그아웃" onClick={()=>db.auth.signOut()}><LogOut size={17}/></button>}
     <label className="area-switch"><span className="sr-only">장르 선택</span><select aria-label="장르 선택" value={visibleGenres.some(a=>a.id===area)?area:visibleGenres[0].id} onChange={e=>{if(e.target.value==='genre-archive')setGenreArchiveOpen(true);else switchGenre(e.target.value)}}>{visibleGenres.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}<option value="genre-archive">아카이브 관리</option></select><ChevronDown size={15}/></label>
    </div></header>
-  <main className={'content care-content'+(!isTimerOpen&&!isRecordOpen&&area==='face'&&group===sourceGroup('voice')?' voice-library-theme':'')+(!isTimerOpen&&!isRecordOpen&&area!=='face'&&group===sourceGroup('circulation')?' circulation-library-theme':'')+(!isTimerOpen&&!isRecordOpen&&area!=='face'&&group===sourceGroup('strength')?' strength-library-theme':'')+(!isTimerOpen&&!isRecordOpen&&area!=='face'&&group===sourceGroup('gym')?' gym-library-theme':'')}>{area==='workout-log'?<WorkoutLog key={userId} data={data} onUpdate={update}/>:area==='weight-tracker'?<WeightTracker key={userId} data={data} onUpdate={update} sync={sync}/>:area==='motion-flow'?<MotionFlow key={userId} userId={userId}/>:area==='movement'?<MovementFlow/>:area==='my-sequence'?<GenreBook key={'my-sequence-'+sequenceBook+':'+userId} area={'my-sequence-'+sequenceBook} userId={userId}/>:area==='practice-diary'?<GenreBook key={'practice-book:'+userId} area="practice-book" userId={userId}/>: bookTab&&area==='core'&&coreTab==='book2'?<SafeBook key={'safe-fascia:'+userId} area="fascia" userId={userId}/>:bookTab&&area!=='dashboard'?<GenreBook key={area+':'+(coreTab==='book2'?'book2':'book')} area={coreTab==='book2'&&area==='glutes'?'glutes-book2':coreTab==='book2'&&area==='core'?'core-fascia-book':area} userId={userId}/>:area==='dashboard'&&dashboardTab==='in'?<DashboardInbox videos={data.dashboardVideos} onAdd={added=>update(d=>{d.dashboardVideos=[...new Map([...(d.dashboardVideos||[]),...added].map(x=>[x.videoId,x])).values()]})} onRemove={id=>update(d=>{d.dashboardVideos=(d.dashboardVideos||[]).filter(x=>x.videoId!==id)})}/>:area==='dashboard'?<Dashboard tab={dashboardTab} checks={data.dashboardChecks} onChange={(day,id,checked)=>update(d=>{d.dashboardChecks=d.dashboardChecks||{};const previous=d.dashboardChecks[day]||[];d.dashboardChecks[day]=checked?[...new Set([...previous,id])]:previous.filter(x=>x!==id)})}/>:(area==='glutes'||area==='core')&&coreTab==='inbox2'?<CareLibrary key={area+'-secondary'} data={data} onUpdate={update} area={area==='glutes'?'glutes-video2':'core-fascia'} group="massage" sync={sync} database={db} userId={userId} hideHeading/>:studioAreas.includes(area)?<CoreStudio key={area} area={area} tab={coreTab} data={data} onUpdate={update} sync={sync} database={db} userId={userId}/>:isRecordOpen?<PracticeRecords logs={area==='face'?practiceLogs:(data.bodyPracticeLogs||[]).filter(x=>x.area===area)} area={area}/>:isTimerOpen?<div className="body-timer-page"><div className="body-timer-sticky"><h1 className="body-timer-title">Timer</h1><div className="body-stopwatch"><span className="body-stopwatch-time" role="timer">{stopwatchLabel}</span><button type="button" className="body-stopwatch-play" aria-label={stopwatchRunning?"초시계 일시정지":"초시계 시작"} onClick={toggleStopwatch}>{stopwatchRunning?<Pause size={20} fill="currentColor"/>:<Play size={20} fill="currentColor"/>}</button><button type="button" className="body-stopwatch-reset" aria-label="초시계 초기화" onClick={resetStopwatch}><RotateCcw size={17}/></button></div></div><div className="body-timer-subtabs" role="tablist" aria-label="타이머 종류">{timerKinds.map(t=><button key={t.id} type="button" role="tab" aria-selected={activeTimerKind===t.id} className={activeTimerKind===t.id?'active '+t.id:''} onClick={()=>selectTimerKind(t.id)}>{t.name}</button>)}</div><RoutineTimer key={userId+':'+area+':'+activeTimerKind+':'+sourceGroup(activeTimerKind)} data={data} onUpdate={update} area={area} group={sourceGroup(activeTimerKind)} theme={activeTimerKind} userId={userId} database={db} onRecordSeconds={area==='face'?recordPractice:recordBodyPractice} embedded/></div>:<CareLibrary data={data} onUpdate={update} area={area} group={group} sync={sync} database={db} userId={userId}/>}</main>
+  {db&&<small role="status" className="account-record-status" title={accountSyncLabel[account.status]}>{saving?'운동 기록 저장 중':sync==='저장 실패'||sync.startsWith('서버 변경')?'기록 확인 필요':compactAccountSyncLabel[account.status]}</small>}
+  <main key={String(userId)+':'+(account.restored||0)+':'+importRevision} className={'content care-content'+(!isTimerOpen&&!isRecordOpen&&area==='face'&&group===sourceGroup('voice')?' voice-library-theme':'')+(!isTimerOpen&&!isRecordOpen&&area!=='face'&&group===sourceGroup('circulation')?' circulation-library-theme':'')+(!isTimerOpen&&!isRecordOpen&&area!=='face'&&group===sourceGroup('strength')?' strength-library-theme':'')+(!isTimerOpen&&!isRecordOpen&&area!=='face'&&group===sourceGroup('gym')?' gym-library-theme':'')}>{area==='workout-log'?<WorkoutLog key={userId} data={data} onUpdate={update}/>:area==='weight-tracker'?<WeightTracker key={userId} data={data} onUpdate={update} sync={sync}/>:area==='motion-flow'?<MotionFlow key={userId} userId={userId}/>:area==='movement'?<MovementFlow key={userId} userId={userId}/>:area==='my-sequence'?<GenreBook key={'my-sequence-'+sequenceBook+':'+userId} area={'my-sequence-'+sequenceBook} userId={userId}/>:area==='practice-diary'?<GenreBook key={'practice-book:'+userId} area="practice-book" userId={userId}/>: bookTab&&area==='core'&&coreTab==='book2'?<SafeBook key={'safe-fascia:'+userId} area="fascia" userId={userId}/>:bookTab&&area!=='dashboard'?<GenreBook key={area+':'+(coreTab==='book2'?'book2':'book')} area={coreTab==='book2'&&area==='glutes'?'glutes-book2':coreTab==='book2'&&area==='core'?'core-fascia-book':area} userId={userId}/>:area==='dashboard'&&dashboardTab==='in'?<DashboardInbox videos={data.dashboardVideos} onAdd={added=>update(d=>{d.dashboardVideos=[...new Map([...(d.dashboardVideos||[]),...added].map(x=>[x.videoId,x])).values()]})} onRemove={id=>update(d=>{d.dashboardVideos=(d.dashboardVideos||[]).filter(x=>x.videoId!==id)})}/>:area==='dashboard'?<Dashboard tab={dashboardTab} checks={data.dashboardChecks} onChange={(day,id,checked)=>update(d=>{d.dashboardChecks=d.dashboardChecks||{};const previous=d.dashboardChecks[day]||[];d.dashboardChecks[day]=checked?[...new Set([...previous,id])]:previous.filter(x=>x!==id)})}/>:(area==='glutes'||area==='core')&&coreTab==='inbox2'?<CareLibrary key={area+'-secondary'} data={data} onUpdate={update} area={area==='glutes'?'glutes-video2':'core-fascia'} group="massage" sync={sync} database={db} userId={userId} hideHeading/>:studioAreas.includes(area)?<CoreStudio key={area} area={area} tab={coreTab} data={data} onUpdate={update} sync={sync} database={db} userId={userId}/>:isRecordOpen?<PracticeRecords logs={area==='face'?practiceLogs:(data.bodyPracticeLogs||[]).filter(x=>x.area===area)} area={area}/>:isTimerOpen?<div className="body-timer-page"><div className="body-timer-sticky"><h1 className="body-timer-title">Timer</h1><div className="body-stopwatch"><span className="body-stopwatch-time" role="timer">{stopwatchLabel}</span><button type="button" className="body-stopwatch-play" aria-label={stopwatchRunning?"초시계 일시정지":"초시계 시작"} onClick={toggleStopwatch}>{stopwatchRunning?<Pause size={20} fill="currentColor"/>:<Play size={20} fill="currentColor"/>}</button><button type="button" className="body-stopwatch-reset" aria-label="초시계 초기화" onClick={resetStopwatch}><RotateCcw size={17}/></button></div></div><div className="body-timer-subtabs" role="tablist" aria-label="타이머 종류">{timerKinds.map(t=><button key={t.id} type="button" role="tab" aria-selected={activeTimerKind===t.id} className={activeTimerKind===t.id?'active '+t.id:''} onClick={()=>selectTimerKind(t.id)}>{t.name}</button>)}</div><RoutineTimer key={userId+':'+area+':'+activeTimerKind+':'+sourceGroup(activeTimerKind)} data={data} onUpdate={update} area={area} group={sourceGroup(activeTimerKind)} theme={activeTimerKind} userId={userId} database={db} onRecordSeconds={area==='face'?recordPractice:recordBodyPractice} embedded/></div>:<CareLibrary data={data} onUpdate={update} area={area} group={group} sync={sync} database={db} userId={userId}/>}</main>
   {(area==='movement'||area==='motion-flow'||area==='weight-tracker'||area==='workout-log')?null:area==='practice-diary'?<nav className="bottom-nav" aria-label="연습일기 북 선택"><button type="button" className="active" aria-current="page">연습북</button></nav>:area==='my-sequence'?<nav className="bottom-nav" style={{gridTemplateColumns:'repeat(5,minmax(0,1fr))'}} aria-label="내 시퀀스 북 선택">{[{id:'star',name:'★'},{id:'lower',name:'하체북'},{id:'upper',name:'상체북'},{id:'core',name:'코어북'},{id:'fascia',name:'근막북'}].map(book=><button key={book.id} type="button" className={sequenceBook===book.id?'active':''} onClick={()=>setSequenceBook(book.id)}>{book.name}</button>)}</nav>:area==='dashboard'?<nav className="bottom-nav dashboard-bottom-nav" aria-label="대시보드"><button type="button" className={dashboardTab==='home'?'active':''} onClick={()=>setDashboardTab('home')}>홈</button><button type="button" className={dashboardTab==='in'?'active':''} onClick={()=>setDashboardTab('in')}>IN</button><button type="button" className={dashboardTab==='calendar'?'active':''} onClick={()=>setDashboardTab('calendar')}>일정</button><button type="button" className={dashboardTab==='analysis'?'active':''} onClick={()=>setDashboardTab('analysis')}>분석</button></nav>:studioAreas.includes(area)?<nav className="bottom-nav" aria-label="운동 스튜디오 카테고리"><button type="button" className={coreTab==='inbox'?'active':''} onClick={()=>{setBookTab(false);setCoreTab('inbox')}}>{area==='core'?'코어':'하체'}</button>{area!=='core'&&<button type="button" className={bookTab&&coreTab!=='book2'?'active':''} onClick={()=>{setCoreTab('inbox');setBookTab(true)}}>하체북</button>}{(area==='glutes'||area==='core')?<><button type="button" className={coreTab==='inbox2'&&!bookTab?'active':''} onClick={()=>{setBookTab(false);setCoreTab('inbox2')}}>{area==='core'?'근막':'상체'}</button><button type="button" className={bookTab&&coreTab==='book2'?'active':''} onClick={()=>{setCoreTab('book2');setBookTab(true)}}>{area==='core'?'근막북':'상체북'}</button></>:<><button type="button" className={coreTab==='techniques'?'active':''} onClick={()=>{setBookTab(false);setCoreTab('techniques')}}>기술 라이브러리</button><button type="button" className={coreTab==='records'?'active':''} onClick={()=>{setBookTab(false);setCoreTab('records')}}>기록</button></>}</nav>:<nav className={'bottom-nav'+(area==='face'?'':' bottom-nav-five')} aria-label="운동 카테고리">{visibleBottomTabs.map(g=>g.id==='__records'?<button key="__records" type="button" className={recordsTab?'active':''} onClick={()=>{setBookTab(false);setRecordsTab(true);setTimerTab(false)}}>기록</button>:g.id==='__timer'?<button key="__timer" type="button" className={timerTab?'active':''} onClick={()=>{setTimerTab(true);setRecordsTab(false)}}>Timer</button>:<button key={g.id} type="button" className={!timerTab&&!recordsTab&&group===g.id?'active':''} title="길게 눌러 이름 변경" onPointerDown={e=>{if(e.pointerType==='mouse'&&e.button!==0)return;beginGroupPress(g)}} onPointerUp={cancelGroupPress} onPointerCancel={cancelGroupPress} onPointerLeave={cancelGroupPress} onContextMenu={e=>{e.preventDefault();cancelGroupPress();suppressGroupClick.current=true;setGroupRename({area,group:g.id});setGroupDraft(groupName(area,g))}} onClick={()=>chooseBottom(g.id)}><span>{area==='face'&&g.id==='machine'?'기록':groupName(area,g)}</span></button>)}<button type="button" className={bookTab?'active':''} onClick={()=>{setBookTab(true);setTimerTab(false);setRecordsTab(false)}}>Book</button></nav>}
   {genreArchiveOpen&&<div className="level-rename-backdrop" role="presentation" onClick={()=>setGenreArchiveOpen(false)}><div className="level-rename" role="dialog" aria-modal="true" aria-label="장르 아카이브 관리" onClick={e=>e.stopPropagation()} style={{maxHeight:'80dvh',overflowY:'auto',width:'min(92vw,420px)'}}><strong>아카이브 관리</strong><p>장르를 숨겨도 기존 운동 기록은 유지됩니다.</p><div style={{display:'grid',gap:8,margin:'12px 0'}}>{visibleGenres.map(a=><div key={a.id} style={{display:'flex',alignItems:'center',gap:8,justifyContent:'space-between'}}><span>{a.name}</span><button type="button" disabled={visibleGenres.length<=1||blockedSave.current} onClick={()=>changeGenreArchive(a.id,true)}>보관</button></div>)}</div><hr/><strong>보관된 장르</strong><div style={{display:'grid',gap:8,margin:'12px 0'}}>{archivedGenres.length?areas.filter(a=>archivedGenres.includes(a.id)).map(a=><div key={a.id} style={{display:'flex',alignItems:'center',gap:8,justifyContent:'space-between'}}><span>{a.name}</span><button type="button" disabled={blockedSave.current} onClick={()=>changeGenreArchive(a.id,false)}>복원</button></div>):<p>보관된 장르가 없습니다.</p>}</div><div className="rename-actions"><button type="button" className="primary" onClick={()=>setGenreArchiveOpen(false)}>닫기</button></div></div></div>}
   {groupRename&&<div className="level-rename-backdrop" role="presentation" onClick={()=>setGroupRename(null)}><form className="level-rename" role="dialog" aria-modal="true" aria-label="하단 카테고리 이름 변경" onClick={e=>e.stopPropagation()} onSubmit={saveGroupName}><strong>하단 카테고리 이름 변경</strong><p>{areas.find(a=>a.id===groupRename.area)?.name} · 이 장르에만 적용돼</p><input autoFocus value={groupDraft} onChange={e=>setGroupDraft(e.target.value)} maxLength={20} aria-label="새 카테고리 이름" required/><div className="rename-actions"><button type="button" onClick={()=>setGroupRename(null)}>취소</button><button type="submit" className="primary" disabled={!groupDraft.trim()}>저장</button></div></form></div>}

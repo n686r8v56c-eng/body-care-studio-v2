@@ -1,4 +1,3 @@
-import { watchAccountTransaction } from './accountSync.js';
 import React,{useEffect,useRef,useState} from 'react';
 import './GenreBook.css';
 const DB='body-care-safe-books-v1',STORE='entries';
@@ -7,7 +6,7 @@ const ensureHierarchy=d=>({...d,folders:d.folders.map(f=>f.middles?.length?f:{..
 const youtubeId=raw=>{try{const u=new URL(String(raw||'').trim());const host=u.hostname.toLowerCase();const parts=u.pathname.split('/').filter(Boolean);const id=host==='youtu.be'?parts[0]:['youtube.com','www.youtube.com','m.youtube.com','music.youtube.com','www.youtube-nocookie.com'].includes(host)?(u.searchParams.get('v')||(['shorts','embed','live'].includes(parts[0])?parts[1]:'')):'';return id&&id.length===11&&Array.from(id).every(ch=>'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'.includes(ch))?id:''}catch{return ''}};
 const uid=()=>crypto.randomUUID?.()||String(Date.now()+Math.random());
 const open=()=>new Promise((ok,no)=>{const q=indexedDB.open(DB,1);q.onupgradeneeded=()=>q.result.createObjectStore(STORE);q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)});
-const transaction=async(mode,fn)=>{const db=await open();try{return await new Promise((ok,no)=>{const tx=watchAccountTransaction(db.transaction(STORE,mode)),store=tx.objectStore(STORE);let result;try{result=fn(store,tx)}catch(e){tx.abort();no(e);return}tx.oncomplete=()=>ok(result);tx.onerror=()=>no(tx.error);tx.onabort=()=>no(tx.error||Error('저장 취소'))})}finally{db.close()}};
+const transaction=async(mode,fn)=>{const db=await open();try{return await new Promise((ok,no)=>{const tx=db.transaction(STORE,mode),store=tx.objectStore(STORE);let result;try{result=fn(store,tx)}catch(e){tx.abort();no(e);return}tx.oncomplete=()=>ok(result);tx.onerror=()=>no(tx.error);tx.onabort=()=>no(tx.error||Error('저장 취소'))})}finally{db.close()}};
 const get=async key=>{const db=await open();try{return await new Promise((ok,no)=>{const q=db.transaction(STORE).objectStore(STORE).get(key);q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)})}finally{db.close()}};
 const save=async(key,data)=>{await transaction('readwrite',store=>{store.put(data,key);store.put({at:new Date().toISOString(),data},key+':history:'+String(data.revision).padStart(9,'0'))});const check=await get(key);if(JSON.stringify(check)!==JSON.stringify(data))throw Error('저장 후 검증 실패')};
 const exportJson=(name,obj)=>{const url=URL.createObjectURL(new Blob([JSON.stringify(obj,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500)};

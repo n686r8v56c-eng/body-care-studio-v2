@@ -1,5 +1,3 @@
-import { storeAccountPreference } from './accountSync.js';
-import { watchAccountTransaction } from './accountSync.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {Search,Archive,Plus,Pin,Copy,Link2,X,ImagePlus,Type,Trash2} from 'lucide-react';
 import './GenreBook.css';
@@ -191,7 +189,7 @@ const youtubeId=raw=>{try{const u=new URL(String(raw||'').trim());const host=u.h
 const instagramUrl=raw=>{try{const u=new URL(String(raw||'').trim());if(!['instagram.com','www.instagram.com','m.instagram.com'].includes(u.hostname.toLowerCase()))return '';const parts=u.pathname.split('/').filter(Boolean);if(!['p','reel','reels','tv','stories'].includes(parts[0])||!parts[1])return '';return 'https://www.instagram.com/'+(parts[0]==='reels'?'reel':parts[0])+'/'+parts.slice(1).join('/')+'/'}catch{return ''}};
 const uid=()=>crypto.randomUUID?.()||String(Date.now()+Math.random());
 const openImages=()=>new Promise((resolve,reject)=>{const req=indexedDB.open('body-care-v2-book-images',1);req.onupgradeneeded=()=>req.result.createObjectStore('images');req.onerror=()=>reject(req.error);req.onsuccess=()=>resolve(req.result)});
-async function putImage(id,blob){const db=await openImages();return new Promise((resolve,reject)=>{const tx=watchAccountTransaction(db.transaction('images','readwrite'));tx.objectStore('images').put(blob,id);tx.oncomplete=()=>{db.close();resolve()};tx.onerror=()=>{db.close();reject(tx.error)}})}
+async function putImage(id,blob){const db=await openImages();return new Promise((resolve,reject)=>{const tx=db.transaction('images','readwrite');tx.objectStore('images').put(blob,id);tx.oncomplete=()=>{db.close();resolve()};tx.onerror=()=>{db.close();reject(tx.error)}})}
 async function getImage(id){const db=await openImages();return new Promise((resolve,reject)=>{const tx=db.transaction('images');const req=tx.objectStore('images').get(id);req.onsuccess=()=>{db.close();resolve(req.result)};req.onerror=()=>{db.close();reject(req.error)}})}
 function InstagramPreview({url,coverId}){
  if(coverId)return <div className="genre-instagram-preview"><CardImage id={coverId}/><span className="genre-instagram-mark">Instagram</span></div>;
@@ -239,7 +237,7 @@ export default function GenreBook({area,userId}){
  const longPress=(kind,name)=>({onPointerDown:e=>{if(e.pointerType==='mouse'&&e.button!==0)return;clearTimeout(holdTimer.current);holdTriggered.current=false;holdTimer.current=setTimeout(()=>{holdTriggered.current=true;setManage({kind,name})},550)},onPointerUp:()=>clearTimeout(holdTimer.current),onPointerLeave:()=>clearTimeout(holdTimer.current),onPointerCancel:()=>clearTimeout(holdTimer.current),onContextMenu:e=>{e.preventDefault();clearTimeout(holdTimer.current);holdTriggered.current=true;setManage({kind,name})},onClickCapture:e=>{if(holdTriggered.current){e.stopPropagation();e.preventDefault();holdTriggered.current=false}}});
  useEffect(()=>()=>clearTimeout(holdTimer.current),[]);
  useEffect(()=>{setState(read(storageKey,isCoreBook(area)));setModal(null)},[storageKey]);
- const save=fn=>setState(prev=>{const next=fn(prev);try{storeAccountPreference(storageKey,JSON.stringify(next))}catch{alert('저장 공간이 부족해.')}return next});
+ const save=fn=>setState(prev=>{const next=fn(prev);try{localStorage.setItem(storageKey,JSON.stringify(next))}catch{alert('저장 공간이 부족해.')}return next});
  const rawFolders=state.folders?.length?state.folders:['Korea','China'];
  const starOrder=['침대','벽','발','림프'];
  const folders=area==='my-sequence-star'?[...starOrder.filter(f=>rawFolders.includes(f)),...rawFolders.filter(f=>!starOrder.includes(f))]:rawFolders;

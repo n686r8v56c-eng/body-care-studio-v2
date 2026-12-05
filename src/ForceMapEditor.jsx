@@ -1,16 +1,14 @@
 import React,{useRef,useState,useEffect} from 'react';
-import { forceMapKey } from './accountDevice.js';
-import { accountRecordChanged } from './accountSync.js';
+const KEY='body-care-force-map-v1';
 const id=()=>globalThis.crypto?.randomUUID?.()||String(Date.now()+Math.random());
 const initial=()=>({image:'',ratio:1,items:[]});
-function load(key){try{const v=JSON.parse(localStorage.getItem(key)||'null');return v&&Array.isArray(v.items)?v:initial()}catch{return initial()}}
-export default function ForceMapEditor({userId}){
- const key=forceMapKey(userId);
- const [doc,setDoc]=useState(()=>load(key)),[tool,setTool]=useState('arrow'),[selected,setSelected]=useState(null),[color,setColor]=useState('#8b5cf6'),[message,setMessage]=useState('');
+function load(){try{const v=JSON.parse(localStorage.getItem(KEY)||'null');return v&&Array.isArray(v.items)?v:initial()}catch{return initial()}}
+export default function ForceMapEditor(){
+ const [doc,setDoc]=useState(load),[tool,setTool]=useState('arrow'),[selected,setSelected]=useState(null),[color,setColor]=useState('#8b5cf6'),[message,setMessage]=useState('');
  const svg=useRef(null),drag=useRef(null),input=useRef(null);
  const [imageRatio,setImageRatio]=useState(doc.ratio||1);
  useEffect(()=>{if(!doc.image)return;const img=new Image();img.onload=()=>setImageRatio(img.naturalWidth/img.naturalHeight);img.src=doc.image},[doc.image]);
- useEffect(()=>{try{const value=JSON.stringify(doc);if(localStorage.getItem(key)!==value){localStorage.setItem(key,value);if(userId)accountRecordChanged()}setMessage('')}catch{setMessage('저장 공간이 부족해. 이미지를 내려받아 보관해 줘.')}},[doc,key,userId]);
+ useEffect(()=>{try{localStorage.setItem(KEY,JSON.stringify(doc));setMessage('')}catch{setMessage('저장 공간이 부족해. 이미지를 내려받아 보관해 줘.')}},[doc]);
  const position=e=>{const r=svg.current.getBoundingClientRect();return {x:Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100)),y:Math.max(0,Math.min(100,(e.clientY-r.top)/r.height*100))}};
  const upload=e=>{const f=e.target.files?.[0];if(!f)return;if(!['image/jpeg','image/png','image/webp'].includes(f.type)){setMessage('JPG, PNG, WEBP만 가능해.');return}if(f.size>8*1024*1024){setMessage('8MB 이하 사진을 선택해 줘.');return}const reader=new FileReader();reader.onload=()=>{const img=new Image();img.onload=()=>{const ratio=img.naturalWidth/img.naturalHeight;setImageRatio(ratio);setDoc({image:String(reader.result),ratio,items:[]});setSelected(null)};img.src=String(reader.result)};reader.readAsDataURL(f);e.target.value=''};
  const start=e=>{if(!doc.image)return;if(e.target.closest('[data-item]'))return;if(tool==='select'){setSelected(null);return}const p=position(e);const item=tool==='text'?{id:id(),type:'text',x:p.x,y:p.y,text:'텍스트',color,size:4}:tool==='circle'?{id:id(),type:'circle',x:p.x,y:p.y,radius:5,color}: {id:id(),type:tool,x:p.x,y:p.y,ex:Math.min(100,p.x+16),ey:p.y,cx:Math.min(100,p.x+8),cy:Math.max(0,p.y-12),color};setDoc(d=>({...d,items:[...d.items,item]}));setSelected(item.id);if(tool!=='text'&&tool!=='circle')drag.current={id:item.id,kind:'end'};e.currentTarget.setPointerCapture(e.pointerId)};

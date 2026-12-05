@@ -296,7 +296,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       const localContent=book&&!missing?await bookHash(value):null;
       const serverContent=book&&serverMark!==null&&await verifiedBook(current.payload)?await bookHash(current.payload.value):null;
       const priorContent=semantic.get(key);
-      const semanticBaseline=priorContent?.wire===previous?priorContent.content:null;
+      const semanticBaseline=book&&priorContent&&priorContent.wire===previous?priorContent.content:null;
       const sameContent=book&&localContent!==null&&serverContent!==null&&localContent===serverContent;
       const localUnchanged=localMark===previous||(book&&semanticBaseline!==null&&localContent===semanticBaseline);
       const serverUnchanged=serverMark===previous||(book&&semanticBaseline!==null&&serverContent===semanticBaseline);

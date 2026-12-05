@@ -51,9 +51,12 @@ function checked(result) {
   return result.data;
 }
 
-function files(client, user, namespace) {
+function files(client, user, namespace, stopped) {
   const storage = client.storage.from(bucket);
   const known = new Set();
+  const fileMarker = hash => 'flow-account-file:' + user + ':' + namespace + ':' + hash;
+  const confirmed = hash => { try { return localStorage.getItem(fileMarker(hash)) === '1'; } catch { return false; } };
+  function remember(hash) { known.add(hash); try { localStorage.setItem(fileMarker(hash), '1'); } catch {} }
   function path(hash) {
     if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('저장된 파일 주소가 올바르지 않아요.');
     return user + '/' + namespace + '/' + hash;
@@ -64,7 +67,7 @@ function files(client, user, namespace) {
         const dataUrl = typeof value === 'string';
         const blob = dataUrl ? await (await fetch(value)).blob() : value;
         const hash = await digest(await blob.arrayBuffer());
-        if (!known.has(hash)) pending.set(hash, blob);
+        if (!known.has(hash) && !confirmed(hash)) pending.set(hash, blob);
         const encoded = { flowFile: hash, format: dataUrl ? 'data-url' : 'blob', mime: blob.type };
         if (typeof File !== 'undefined' && blob instanceof File) {
           encoded.filename = blob.name;
@@ -84,10 +87,11 @@ function files(client, user, namespace) {
     },
     async upload(pending) {
       for (const [hash, blob] of pending) {
-        if (known.has(hash)) continue;
+        if (stopped()) throw new Error('백업 중단');
+        if (known.has(hash) || confirmed(hash)) continue;
         const { error } = await storage.upload(path(hash), blob, { contentType: blob.type || 'application/octet-stream', upsert: false });
         if (error && !['409', 'Duplicate', 'ResourceAlreadyExists'].includes(String(error.statusCode || error.status || error.error || error.code))) throw error;
-        known.add(hash);
+        remember(hash);
       }
     },
     async unpack(value) {
@@ -121,7 +125,11 @@ function files(client, user, namespace) {
 export function createAccountSync({ client, user, namespace, device, onStatus, onRestored }) {
   const prefix = namespace + ':';
   const markersKey = 'flow-account-baseline:' + prefix + user;
-  const media = files(client, user, namespace);
+  const media = files(client, user, namespace, () => stopped);
+  const successKey = 'flow-account-success:' + prefix + user;
+  let progress = null;
+  function lastSuccess() { try { return localStorage.getItem(successKey); } catch { return null; } }
+  function checkpoint(baseline) { localStorage.setItem(markersKey, JSON.stringify(Object.fromEntries(baseline))); }
   let stopped = false, timer, tail = Promise.resolve();
   let retryTimer, activity = 0;
   const conflictPrefix = namespace + '-conflict:';
@@ -131,7 +139,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
   function show(kind) {
     if (!stopped) {
       lastStatus = kind;
-      onStatus(kind);
+      onStatus(kind, { ...progress, lastSuccess: lastSuccess() });
     }
     return kind;
   }
@@ -176,6 +184,8 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
 
     const remote = new Map(rows.map(row => [row.payload.key, row]));
     const keys = new Set([...local.keys(), ...remote.keys(), ...baseline.keys()]);
+    progress = { phase: pull ? 'restore' : 'backup', total: keys.size, processed: 0, confirmed: 0, groups: {}, error: null };
+    show(pull ? 'loading' : 'saving');
     const changes = [];
     const acknowledged = [];
     let conflict = false, refresh = false;
@@ -183,6 +193,10 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     const incomplete = pull ? new Set() : (device.incomplete?.(local) || new Set());
     const isImage = key => key.startsWith('["genre-image"') || key.startsWith('["safe-image"');
     for (const key of [...keys].sort((a,b) => Number(isImage(b)) - Number(isImage(a)))) {
+      const group = (() => { try { const [kind, id] = JSON.parse(key); if (kind === 'genre-image' || kind === 'safe-image') return '사진'; if (kind === 'preference' && String(id).includes('book:')) return '장르 북'; if (kind === 'safe-book' || kind === 'safe-history') return '북 및 이력'; return '기타 기록'; } catch { return '기타 기록'; } })();
+      const g = progress.groups[group] ||= { processed: 0, confirmed: 0 };
+      let verified = false;
+      try {
       if (incomplete.has(key)) continue;
       if (stopped) return lastStatus;
       const recordKey = prefix + await fingerprint(key);
@@ -198,6 +212,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       const serverMark = current?.payload?.deleted ? null : current?.payload?.hash ?? null;
 
       if (localMark === serverMark) {
+        verified = true;
         if (!pull && removal) acknowledged.push(removal);
         if (localMark === null) baseline.delete(key);
         else baseline.set(key, localMark);
@@ -226,9 +241,18 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
         if (removal) acknowledged.push(removal);
         if (missing) baseline.delete(key);
         else baseline.set(key, localMark);
+        checkpoint(baseline);
+        verified = true;
       } else {
         await archiveConflict(key, localMark, value, pending);
         conflict = true;
+      }
+      } finally {
+        progress.processed++; g.processed++;
+        if (verified) { progress.confirmed++; g.confirmed++; }
+        if (!pull && verified) checkpoint(baseline);
+        progress.groups = { ...progress.groups, [group]: { ...g } };
+        show(pull ? 'loading' : 'saving');
       }
     }
 
@@ -241,7 +265,9 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     }
     localStorage.setItem(markersKey, JSON.stringify(Object.fromEntries(baseline)));
     for (const acknowledge of acknowledged) acknowledge();
-    return show(pull || activity !== startActivity ? 'saving' : conflict ? 'conflict' : incomplete.size ? 'incomplete' : refresh ? 'refresh' : 'saved');
+    const status = pull || activity !== startActivity ? 'saving' : conflict ? 'conflict' : incomplete.size ? 'incomplete' : refresh ? 'refresh' : 'saved';
+    if (status === 'saved') { try { localStorage.setItem(successKey, new Date().toISOString()); } catch {} }
+    return show(status);
   }
 
   function run(pull, canRestore = () => false) {
@@ -249,6 +275,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     clearTimeout(retryTimer);
     const next = tail.then(() => sync(pull, canRestore)).catch(error => {
       console.warn('Account sync:', error.message);
+      progress = { ...progress, error: error.message || '연결 오류' };
       return show('pending');
     });
     tail = next;
@@ -272,7 +299,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     if (document.visibilityState === 'visible') schedule();
   }
   function onStorage(event) {
-    if (event.key !== markersKey && !event.key?.startsWith('flow-account-baseline:')) onChange();
+    if (event.key !== markersKey && !/^flow-account-(baseline|file|success):/.test(event.key || '')) onChange();
   }
   window.addEventListener(changeEvent, onChange);
   window.addEventListener('online', schedule);

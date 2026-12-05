@@ -286,6 +286,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       const previous = baseline.get(key);
       const removal = device.removal?.(key);
       if (pull && (!current || removal)) continue;
+      if (pull && !allowRestore()) return show('refresh');
       const pending = new Map();
       const value = local.has(key) ? await media.pack(local.get(key), pending) : null;
       const missing = !local.has(key);
@@ -312,7 +313,14 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
         if (!pull || !allowRestore()) { refresh = true; continue; }
         if(book&&serverMark!==null&&serverContent===null)throw Error('장르 북 서버 내용 검증 불일치');
         const restored = serverMark === null ? undefined : await media.unpack(current.payload.value);
-        changes.push([key, book?keepBookNav(restored,local.get(key)):restored]);
+        // Save missing records incrementally, so a later interruption does not discard downloaded photos.
+        const nextValue=book?keepBookNav(restored,local.get(key)):restored;
+        if(!allowRestore())return show('refresh');
+        if(missing&&restored!==undefined){
+          await device.apply([[key,nextValue]],true,allowRestore);
+          if(!allowRestore())return show('refresh');
+          verified=true;
+        }else changes.push([key,nextValue]);
         if(book&&serverContent!==null)semantic.set(key,{wire:serverMark,content:serverContent});
         if (serverMark === null) baseline.delete(key);
         else baseline.set(key, serverMark);
@@ -358,6 +366,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       if (!allowRestore()) return show('refresh');
       onRestored?.();
     }
+    if(pull)onRestored?.();
     localStorage.setItem(markersKey, JSON.stringify(Object.fromEntries(baseline)));
     semanticCheckpoint(semantic);
     for (const acknowledge of acknowledged) acknowledge();

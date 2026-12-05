@@ -989,7 +989,7 @@ export default function App(){
  const changeGenreArchive=(id,hide)=>{if(!loaded||blockedSave.current)return;if(hide&&visibleGenres.length<=1)return;if(hide&&!confirm(areas.find(a=>a.id===id).name+' 장르를 보관할까요? 기존 기록은 유지됩니다.'))return;update(d=>{const current=normalizeArchivedGenres(d.archivedGenres);d.archivedGenres=hide?normalizeArchivedGenres([...current,id]):current.filter(x=>x!==id)});if(hide&&area===id)switchGenre(visibleGenres.find(a=>a.id!==id).id)};
  if(!authReady)return <div className="loading">로그인 확인 중…</div>;
  if(db&&!session)return <Auth message={notice}/>;
- if(!loaded||(db&&userId&&!account.ready))return <div className="loading">내 목록 불러오는 중…</div>;
+ if(!loaded||(db&&userId&&!account.ready))return <div className="loading" style={{padding:24}}><div>계정 자료 복원 중…</div>{account.progress?.total>0&&<><progress style={{width:"100%",accentColor:"#9272bc"}} max={account.progress.total} value={account.progress.processed||0}/><p>확인 {account.progress.processed||0}/{account.progress.total} · 일치/적용 {account.progress.confirmed||0}</p>{Object.entries(account.progress.groups||{}).map(([name,g])=><div key={name}>{name}: {g.confirmed}/{g.processed}</div>)}</>}<p>기존 자료는 삭제하지 않아요. 복원 중에는 이 화면을 유지해 주세요.</p></div>;
  return <div className="app">
   <header className="header"><div className="brand"><span className="symbol">✦</span><div><strong>BODY CARE</strong></div></div>
    <div className="header-right">

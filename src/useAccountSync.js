@@ -20,12 +20,13 @@ export function useAccountSync(client, user, namespace, makeDevice) {
     syncRef.current=sync;
     let restoring = true;
     const pauseRestore = () => { restoring = false; };
-    document.addEventListener('pointerdown', pauseRestore, true);
-    document.addEventListener('keydown', pauseRestore, true);
+
     const showApp = () => {
       if (active) setState(previous => ({ ...previous, user, ready: true }));
     };
-    const deadline = setTimeout(showApp, 3500);
+    // Keep content editors unmounted until the initial restore attempt finishes.
+    // The loading screen reports progress; touching it must not cancel restoration.
+    const deadline = null;
     function finishStartup() {
       clearTimeout(deadline);
       document.removeEventListener('pointerdown', pauseRestore, true);

@@ -9,8 +9,8 @@ export function useAccountSync(client, user, namespace, makeDevice) {
     setState({ user, ready: false, status: 'loading' });
     const sync = createAccountSync({
       client, user, namespace, device: makeDevice(user),
-      onStatus: status => {
-        if (active) setState(previous => ({ ...previous, user, status }));
+      onStatus: (status, progress) => {
+        if (active) setState(previous => ({ ...previous, user, status, progress }));
       },
       onRestored: () => {
         if (active) setState(previous => ({ ...previous, restored: (previous.restored || 0) + 1 }));

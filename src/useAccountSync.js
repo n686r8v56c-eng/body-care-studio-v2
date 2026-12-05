@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { createAccountSync } from './accountSync.js';
 
 export function useAccountSync(client, user, namespace, makeDevice) {
+  const syncRef=useRef(null);
   const [state, setState] = useState({ user: null, ready: false, status: 'loading' });
   useEffect(() => {
     if (!client || !user) return;
@@ -16,6 +17,7 @@ export function useAccountSync(client, user, namespace, makeDevice) {
         if (active) setState(previous => ({ ...previous, restored: (previous.restored || 0) + 1 }));
       }
     });
+    syncRef.current=sync;
     let restoring = true;
     const pauseRestore = () => { restoring = false; };
     document.addEventListener('pointerdown', pauseRestore, true);
@@ -35,7 +37,8 @@ export function useAccountSync(client, user, namespace, makeDevice) {
       active = false;
       finishStartup();
       sync.stop();
+      if(syncRef.current===sync)syncRef.current=null;
     };
   }, [client, user, namespace, makeDevice]);
-  return state.user === user ? state : { ready: false, status: 'loading' };
+  return state.user === user ? {...state,readConflicts:()=>syncRef.current?.readConflicts()??Promise.reject(Error('계정 연결 필요')),chooseConflict:(item,choice)=>syncRef.current?.chooseConflict(item,choice)??Promise.reject(Error('계정 연결 필요'))} : { ready: false, status: 'loading' };
 }

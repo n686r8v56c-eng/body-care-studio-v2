@@ -152,7 +152,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
   async function remoteRows() {
     const rows = [];
     while (true) {
-      let query = client.from(table).select('record_key,payload,revision')
+      let query = client.from(table).select('record_key,payload,revision,updated_at')
         .eq('user_id', user).like('record_key', prefix + '%')
         .order('record_key').limit(200);
       if (rows.length) query = query.gt('record_key', rows.at(-1).record_key);
@@ -169,6 +169,59 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       user_id: user, record_key: recordKey, payload: { key, hash, value }
     });
     if (result.error?.code !== '23505') checked(result);
+    else { const existing=checked(await client.from(table).select('payload,revision').eq('user_id',user).eq('record_key',recordKey).maybeSingle()); if(existing?.payload?.resolvedAt){const {resolvedAt,selectedHash,...preserved}=existing.payload;checked(await client.from(table).update({payload:preserved}).eq('user_id',user).eq('record_key',recordKey).eq('revision',existing.revision).select('revision').maybeSingle());} }
+  }
+
+  async function conflictRows() {
+    const rows=[];
+    while(true){
+      let q=client.from(table).select('record_key,payload,revision,updated_at').eq('user_id',user).like('record_key',conflictPrefix+'%').order('record_key').limit(200);
+      if(rows.length)q=q.gt('record_key',rows.at(-1).record_key);
+      const page=checked(await q);rows.push(...page);if(page.length<200)return rows;
+    }
+  }
+  const isGenreBook=key=>{try{const [kind,id]=JSON.parse(key);return kind==='preference'&&typeof id==='string'&&id.startsWith('body-care-v2-book:'+user+':')}catch{return false}};
+  async function readConflicts(){
+    const archived=await conflictRows(),rows=await remoteRows(),current=new Map(rows.map(x=>[x.payload.key,x]));
+    return archived.filter(x=>!x.payload.resolvedAt&&x.payload.key).map(x=>({id:x.record_key,revision:x.revision,key:x.payload.key,archived:x.payload,archivedAt:x.updated_at,current:current.get(x.payload.key)?.payload||null,currentAt:current.get(x.payload.key)?.updated_at||null,currentRevision:current.get(x.payload.key)?.revision??null,currentId:current.get(x.payload.key)?.record_key||null,canChoose:isGenreBook(x.payload.key)}));
+  }
+  function chooseConflict(item,choice){
+    const task=tail.then(async()=>{
+      if(stopped||!isGenreBook(item.key)||!['current','archived'].includes(choice))throw Error('장르 북만 안전하게 선택할 수 있어요.');
+      const start=activity,guard=()=>!stopped&&activity===start;
+      const latest=(await readConflicts()).find(x=>x.id===item.id);
+      if(!latest||latest.revision!==item.revision||latest.currentRevision!==item.currentRevision)throw Error('다른 기기에서 변경됐어요. 목록을 다시 확인해 주세요.');
+      const selected=choice==='current'?latest.current:latest.archived;
+      if(!selected||selected.hash===null||selected.deleted||!latest.currentId)throw Error('삭제 버전은 이 화면에서 적용하지 않아요.');
+      if(await fingerprint(selected.value)!==selected.hash)throw Error('백업 내용 검증 불일치');
+      const local=await device.read(),pending=new Map(),value=local.has(item.key)?await media.pack(local.get(item.key),pending):null;
+      const localHash=local.has(item.key)?await fingerprint(value):null;
+      if(localHash!==null&&localHash!==latest.current?.hash&&localHash!==latest.archived.hash)throw Error('이 기기에 새로운 수정이 있어요. 먼저 백업하고 다시 비교해 주세요.');
+      const restored=await media.unpack(selected.value);
+      const candidate=new Map(local);candidate.set(item.key,restored);
+      if(device.incomplete?.(candidate)?.has(item.key))throw Error('선택한 북의 사진 원본이 이 기기에 부족해요. 기존 자료는 변경하지 않았어요.');
+      if(!guard())throw Error('처리 중 수정이 감지됐어요. 다시 시도해 주세요.');
+      if(localHash!==null)await archiveConflict(item.key,localHash,value,pending);
+      if(latest.current?.hash!==null&&latest.current?.hash!==undefined)await archiveConflict(item.key,latest.current.hash,latest.current.value,new Map());
+      if(!guard())throw Error('처리 중 수정이 감지됐어요. 다시 시도해 주세요.');
+      if(choice==='archived'&&selected.hash!==latest.current.hash){
+        const result=checked(await client.from(table).update({payload:{key:item.key,hash:selected.hash,deleted:false,value:selected.value}}).eq('user_id',user).eq('record_key',latest.currentId).eq('revision',latest.currentRevision).select('revision').maybeSingle());
+        if(!result)throw Error('서버 버전이 바뀌었어요. 다시 비교해 주세요.');
+      }
+      if(!guard())throw Error('서버 버전은 보존됐어요. 기기 변경이 감지되어 적용을 중단했어요.');
+      await device.apply([[item.key,restored]],false,guard);
+      if(!guard())throw Error('기기 변경을 감지했어요. 다시 확인해 주세요.');
+      const actual=await device.read(),packed=await media.pack(actual.get(item.key),new Map());
+      if(await fingerprint(packed)!==selected.hash)throw Error('기기 적용 검증 실패. 서버의 두 버전은 보존돼 있어요.');
+      const baseline=markers();baseline.set(item.key,selected.hash);checkpoint(baseline);
+      // Retain every archived payload; only mark versions explicitly compared as resolved.
+      const archives=await conflictRows();
+      for(const row of archives.filter(x=>x.payload.key===item.key&&[latest.current?.hash,latest.archived.hash].includes(x.payload.hash)&&!x.payload.resolvedAt)){
+        checked(await client.from(table).update({payload:{...row.payload,resolvedAt:new Date().toISOString(),selectedHash:selected.hash}}).eq('user_id',user).eq('record_key',row.record_key).eq('revision',row.revision).select('revision').maybeSingle());
+      }
+      onRestored?.();schedule();
+    });
+    tail=task.catch(()=>{});return task;
   }
 
   async function sync(pull, canRestore) {
@@ -307,6 +360,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
   document.addEventListener('visibilitychange', onVisible);
 
   return {
+    readConflicts, chooseConflict,
     async start(canRestore) {
       const status = await run(true, canRestore);
       if (status !== 'pending') schedule();

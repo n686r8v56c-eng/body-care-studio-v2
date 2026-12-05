@@ -33,9 +33,12 @@ export function readAccountRemoval(db, store, key) {
 }
 
 export function storeAccountPreference(key, value) {
-  if (localStorage.getItem(key) !== value) {
+  const prior=localStorage.getItem(key);
+  if (prior !== value) {
+    let navigationOnly=false;
+    if(key.startsWith('body-care-v2-book:')&&prior!==null){try{navigationOnly=JSON.stringify(bookContent(JSON.parse(prior)))===JSON.stringify(bookContent(JSON.parse(value)))}catch{}}
     localStorage.setItem(key, value);
-    accountRecordChanged();
+    if(!navigationOnly)accountRecordChanged();
   }
 }
 
@@ -45,6 +48,26 @@ async function digest(bytes) {
   return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
 }
 const fingerprint = value => digest(encoder.encode(JSON.stringify(value)));
+// JSONB does not preserve object key ordering. Keep existing wire hashes and
+// reconstruct the original pack() ordering when checking plain genre books.
+function sortedJson(value){
+ if(Array.isArray(value))return value.map(sortedJson);
+ if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(key=>[key,sortedJson(value[key])]));
+ return value;
+}
+const bookNav=['folder','selectedSubfolders','selectedMiddleFolders'];
+function bookContent(value){
+ if(!value||typeof value!=='object'||Array.isArray(value))return value;
+ return sortedJson(Object.fromEntries(Object.entries(value).filter(([key])=>!bookNav.includes(key))));
+}
+const bookHash=value=>fingerprint(bookContent(value));
+function keepBookNav(server,local){
+ if(!server||typeof server!=='object'||!local||typeof local!=='object')return server;
+ const result={...server};for(const key of bookNav)if(Object.prototype.hasOwnProperty.call(local,key))result[key]=local[key];return result;
+}
+async function verifiedBook(payload){
+ return !!payload&&typeof payload.hash==='string'&&await fingerprint(sortedJson(payload.value))===payload.hash;
+}
 
 function checked(result) {
   if (result.error) throw new Error(result.error.message);
@@ -127,6 +150,9 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
   const markersKey = 'flow-account-baseline:' + prefix + user;
   const media = files(client, user, namespace, () => stopped);
   const successKey = 'flow-account-success:' + prefix + user;
+  const semanticKey='flow-account-book-content:'+prefix+user;
+  function semanticMarkers(){try{return new Map(Object.entries(JSON.parse(localStorage.getItem(semanticKey)||'{}')))}catch{return new Map()}}
+  function semanticCheckpoint(map){localStorage.setItem(semanticKey,JSON.stringify(Object.fromEntries(map)))}
   let progress = null;
   function lastSuccess() { try { return localStorage.getItem(successKey); } catch { return null; } }
   function checkpoint(baseline) { localStorage.setItem(markersKey, JSON.stringify(Object.fromEntries(baseline))); }
@@ -193,10 +219,11 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       if(!latest||latest.revision!==item.revision||latest.currentRevision!==item.currentRevision)throw Error('다른 기기에서 변경됐어요. 목록을 다시 확인해 주세요.');
       const selected=choice==='current'?latest.current:latest.archived;
       if(!selected||selected.hash===null||selected.deleted||!latest.currentId)throw Error('삭제 버전은 이 화면에서 적용하지 않아요.');
-      if(await fingerprint(selected.value)!==selected.hash)throw Error('백업 내용 검증 불일치');
+      if(!await verifiedBook(selected))throw Error('백업 내용 검증 불일치 · 정렬 후에도 해시가 달라요. 원본을 유지했어요.');
+      if(latest.current?.hash&&!await verifiedBook(latest.current))throw Error('서버 버전 검증 불일치 · 원본 유지');
       const local=await device.read(),pending=new Map(),value=local.has(item.key)?await media.pack(local.get(item.key),pending):null;
       const localHash=local.has(item.key)?await fingerprint(value):null;
-      if(localHash!==null&&localHash!==latest.current?.hash&&localHash!==latest.archived.hash)throw Error('이 기기에 새로운 수정이 있어요. 먼저 백업하고 다시 비교해 주세요.');
+      if(localHash!==null&&localHash!==latest.current?.hash&&localHash!==latest.archived.hash&&await bookHash(value)!==await bookHash(latest.current?.value)&&await bookHash(value)!==await bookHash(latest.archived.value))throw Error('이 기기에 새로운 수정이 있어요. 먼저 백업하고 다시 비교해 주세요.');
       const restored=await media.unpack(selected.value);
       const candidate=new Map(local);candidate.set(item.key,restored);
       if(device.incomplete?.(candidate)?.has(item.key))throw Error('선택한 북의 사진 원본이 이 기기에 부족해요. 기존 자료는 변경하지 않았어요.');
@@ -213,7 +240,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       if(!guard())throw Error('기기 변경을 감지했어요. 다시 확인해 주세요.');
       const actual=await device.read(),packed=await media.pack(actual.get(item.key),new Map());
       if(await fingerprint(packed)!==selected.hash)throw Error('기기 적용 검증 실패. 서버의 두 버전은 보존돼 있어요.');
-      const baseline=markers();baseline.set(item.key,selected.hash);checkpoint(baseline);
+      const baseline=markers();baseline.set(item.key,selected.hash);checkpoint(baseline);const semantic=semanticMarkers();semantic.set(item.key,{wire:selected.hash,content:await bookHash(selected.value)});semanticCheckpoint(semantic);
       // Retain every archived payload; only mark versions explicitly compared as resolved.
       const archives=await conflictRows();
       for(const row of archives.filter(x=>x.payload.key===item.key&&[latest.current?.hash,latest.archived.hash].includes(x.payload.hash)&&!x.payload.resolvedAt)){
@@ -232,6 +259,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     const local = await device.read();
     if (stopped) return lastStatus;
     const baseline = markers();
+    const semantic=semanticMarkers();
     const rows = await remoteRows();
     if (stopped) return lastStatus;
 
@@ -264,20 +292,33 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       const localMark = missing ? null : await fingerprint(value);
       const serverMark = current?.payload?.deleted ? null : current?.payload?.hash ?? null;
 
-      if (localMark === serverMark) {
+      const book=isGenreBook(key);
+      const localContent=book&&!missing?await bookHash(value):null;
+      const serverContent=book&&serverMark!==null&&await verifiedBook(current.payload)?await bookHash(current.payload.value):null;
+      const priorContent=semantic.get(key);
+      const semanticBaseline=priorContent?.wire===previous?priorContent.content:null;
+      const sameContent=book&&localContent!==null&&serverContent!==null&&localContent===serverContent;
+      const localUnchanged=localMark===previous||(book&&semanticBaseline!==null&&localContent===semanticBaseline);
+      const serverUnchanged=serverMark===previous||(book&&semanticBaseline!==null&&serverContent===semanticBaseline);
+      if(book&&sameContent){
+        verified=true;baseline.set(key,serverMark);semantic.set(key,{wire:serverMark,content:serverContent});
+      } else if (localMark === serverMark) {
         verified = true;
         if (!pull && removal) acknowledged.push(removal);
         if (localMark === null) baseline.delete(key);
         else baseline.set(key, localMark);
-      } else if ((missing && !removal) || localMark === previous) {
+        if(book&&localContent!==null)semantic.set(key,{wire:localMark,content:localContent});
+      } else if ((missing && !removal) || localUnchanged) {
         if (!pull || !allowRestore()) { refresh = true; continue; }
+        if(book&&serverMark!==null&&serverContent===null)throw Error('장르 북 서버 내용 검증 불일치');
         const restored = serverMark === null ? undefined : await media.unpack(current.payload.value);
-        changes.push([key, restored]);
+        changes.push([key, book?keepBookNav(restored,local.get(key)):restored]);
+        if(book&&serverContent!==null)semantic.set(key,{wire:serverMark,content:serverContent});
         if (serverMark === null) baseline.delete(key);
         else baseline.set(key, serverMark);
       } else if (pull) {
         continue;
-      } else if (!current || serverMark === previous) {
+      } else if (!current || serverUnchanged) {
         await media.upload(pending);
         if (stopped) return lastStatus;
         const payload = { key, hash: localMark, deleted: missing, value };
@@ -294,6 +335,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
         if (removal) acknowledged.push(removal);
         if (missing) baseline.delete(key);
         else baseline.set(key, localMark);
+        if(book&&localContent!==null)semantic.set(key,{wire:localMark,content:localContent});
         checkpoint(baseline);
         verified = true;
       } else {
@@ -303,7 +345,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       } finally {
         progress.processed++; g.processed++;
         if (verified) { progress.confirmed++; g.confirmed++; }
-        if (!pull && verified) checkpoint(baseline);
+        if (!pull && verified) {checkpoint(baseline);if(isGenreBook(key))semanticCheckpoint(semantic);}
         progress.groups = { ...progress.groups, [group]: { ...g } };
         show(pull ? 'loading' : 'saving');
       }
@@ -317,6 +359,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       onRestored?.();
     }
     localStorage.setItem(markersKey, JSON.stringify(Object.fromEntries(baseline)));
+    semanticCheckpoint(semantic);
     for (const acknowledge of acknowledged) acknowledge();
     const status = pull || activity !== startActivity ? 'saving' : conflict ? 'conflict' : incomplete.size ? 'incomplete' : refresh ? 'refresh' : 'saved';
     if (status === 'saved') { try { localStorage.setItem(successKey, new Date().toISOString()); } catch {} }
@@ -352,7 +395,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     if (document.visibilityState === 'visible') schedule();
   }
   function onStorage(event) {
-    if (event.key !== markersKey && !/^flow-account-(baseline|file|success):/.test(event.key || '')) onChange();
+    if (event.key !== markersKey && !/^flow-account-(baseline|file|success|book-content):/.test(event.key || '')) onChange();
   }
   window.addEventListener(changeEvent, onChange);
   window.addEventListener('online', schedule);

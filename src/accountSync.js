@@ -288,16 +288,31 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       g.processed++;g.confirmed++;progress.processed++;progress.confirmed++;
     }
     show(pull?'loading':'saving');
-    let lastProgressAt=0;
+    let lastProgressAt=0, checkpointCount=0;
+    const missingBatch=[];
     const durableBaseline=new Map(baseline), durableSemantic=new Map(semantic);
     const changes = [];
     const acknowledged = [];
+    async function flushMissing(){
+      if(!missingBatch.length)return;
+      if(!allowRestore())return;
+      const batch=missingBatch.splice(0);
+      await device.apply(batch.map(x=>[x.key,x.value]),true,allowRestore);
+      if(!allowRestore())return;
+      for(const x of batch){
+        durableBaseline.set(x.key,x.hash);
+        if(x.semantic)durableSemantic.set(x.key,x.semantic);
+        progress.confirmed++;progress.groups[x.group].confirmed++;
+      }
+      checkpoint(durableBaseline);semanticCheckpoint(durableSemantic);
+    }
     let conflict = false, refresh = false;
 
     const incomplete = pull ? new Set() : (device.incomplete?.(local) || new Set());
     const isImage = key => key.startsWith('["genre-image"') || key.startsWith('["safe-image"');
     for (const key of [...keys].sort((a,b) => Number(isImage(b)) - Number(isImage(a)))) {
       if(resumed.has(key))continue;
+      if(missingBatch.length>=32){await flushMissing();if(!allowRestore())return show('refresh');}
       const group = groupFor(key);
       const g = progress.groups[group] ||= { processed: 0, confirmed: 0 };
       let verified = false;
@@ -341,9 +356,11 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
         const nextValue=book?keepBookNav(restored,local.get(key)):restored;
         if(!allowRestore())return show('refresh');
         if(missing&&restored!==undefined){
-          await device.apply([[key,nextValue]],true,allowRestore);
-          if(!allowRestore())return show('refresh');
-          verified=true;
+          if(isImage(key)){
+            await device.apply([[key,nextValue]],true,allowRestore);
+            if(!allowRestore())return show('refresh');
+            verified=true;
+          }else missingBatch.push({key,value:nextValue,hash:serverMark,group,semantic:book&&serverContent!==null?{wire:serverMark,content:serverContent}:null});
         }else changes.push([key,nextValue]);
         if(book&&serverContent!==null)semantic.set(key,{wire:serverMark,content:serverContent});
         if (serverMark === null) baseline.delete(key);
@@ -380,7 +397,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
         if(verified){
           if(baseline.has(key))durableBaseline.set(key,baseline.get(key));else durableBaseline.delete(key);
           if(semantic.has(key))durableSemantic.set(key,semantic.get(key));else durableSemantic.delete(key);
-          if(pull){checkpoint(durableBaseline);semanticCheckpoint(durableSemantic);}
+          if(pull){if(isImage(key)||++checkpointCount%32===0){checkpoint(durableBaseline);semanticCheckpoint(durableSemantic);}}
           else {checkpoint(baseline);if(isGenreBook(key))semanticCheckpoint(semantic);}
         }
         progress.groups = { ...progress.groups, [group]: { ...g } };
@@ -390,6 +407,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
 
     if (stopped) return lastStatus;
     if (pull && !allowRestore()) return show('refresh');
+    if(pull){await flushMissing();if(!allowRestore())return show('refresh');}
     if (changes.length) {
       await device.apply(changes,false,allowRestore);
       if (!allowRestore()) return show('refresh');

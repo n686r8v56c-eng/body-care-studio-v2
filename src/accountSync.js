@@ -267,6 +267,29 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     const keys = new Set([...local.keys(), ...remote.keys(), ...baseline.keys()]);
     progress = { phase: pull ? 'restore' : 'backup', total: keys.size, processed: 0, confirmed: 0, groups: {}, error: null };
     show(pull ? 'loading' : 'saving');
+    // Previously verified plain records can be compared without hashing or packing.
+    // Never trust a checkpoint alone: require the actual local value and server payload.
+    function quickEqual(localValue, wire) {
+      if (localValue instanceof Blob || wire?.flowFile) return false;
+      if (typeof localValue === 'string' && /^data:image\//i.test(localValue)) return false;
+      if (localValue === null || wire === null || typeof localValue !== 'object' || typeof wire !== 'object') return localValue === wire;
+      if (Array.isArray(localValue) !== Array.isArray(wire)) return false;
+      const a=Object.keys(localValue).filter(k=>localValue[k]!==undefined), b=Object.keys(wire);
+      return a.length===b.length && a.every(k=>Object.prototype.hasOwnProperty.call(wire,k)&&quickEqual(localValue[k],wire[k]));
+    }
+    const groupFor = key => { try { const [kind,id]=JSON.parse(key); if(kind==='genre-image'||kind==='safe-image')return '사진'; if(kind==='preference'&&String(id).includes('book:'))return '장르 북'; if(kind==='safe-book'||kind==='safe-history')return '북 및 이력'; return '기타 기록'; } catch{return '기타 기록';} };
+    const resumed = new Set();
+    for(const key of (pull?keys:[])){
+      const row=remote.get(key);
+      if(!row||row.payload.deleted||!row.payload.hash||baseline.get(key)!==row.payload.hash||!local.has(key)||device.removal?.(key))continue;
+      if(!quickEqual(local.get(key),row.payload.value))continue;
+      resumed.add(key);
+      const g=progress.groups[groupFor(key)] ||= {processed:0,confirmed:0};
+      g.processed++;g.confirmed++;progress.processed++;progress.confirmed++;
+    }
+    show(pull?'loading':'saving');
+    let lastProgressAt=0;
+    const durableBaseline=new Map(baseline), durableSemantic=new Map(semantic);
     const changes = [];
     const acknowledged = [];
     let conflict = false, refresh = false;
@@ -274,7 +297,8 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     const incomplete = pull ? new Set() : (device.incomplete?.(local) || new Set());
     const isImage = key => key.startsWith('["genre-image"') || key.startsWith('["safe-image"');
     for (const key of [...keys].sort((a,b) => Number(isImage(b)) - Number(isImage(a)))) {
-      const group = (() => { try { const [kind, id] = JSON.parse(key); if (kind === 'genre-image' || kind === 'safe-image') return '사진'; if (kind === 'preference' && String(id).includes('book:')) return '장르 북'; if (kind === 'safe-book' || kind === 'safe-history') return '북 및 이력'; return '기타 기록'; } catch { return '기타 기록'; } })();
+      if(resumed.has(key))continue;
+      const group = groupFor(key);
       const g = progress.groups[group] ||= { processed: 0, confirmed: 0 };
       let verified = false;
       try {
@@ -353,9 +377,14 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
       } finally {
         progress.processed++; g.processed++;
         if (verified) { progress.confirmed++; g.confirmed++; }
-        if (!pull && verified) {checkpoint(baseline);if(isGenreBook(key))semanticCheckpoint(semantic);}
+        if(verified){
+          if(baseline.has(key))durableBaseline.set(key,baseline.get(key));else durableBaseline.delete(key);
+          if(semantic.has(key))durableSemantic.set(key,semantic.get(key));else durableSemantic.delete(key);
+          if(pull){checkpoint(durableBaseline);semanticCheckpoint(durableSemantic);}
+          else {checkpoint(baseline);if(isGenreBook(key))semanticCheckpoint(semantic);}
+        }
         progress.groups = { ...progress.groups, [group]: { ...g } };
-        show(pull ? 'loading' : 'saving');
+        if(Date.now()-lastProgressAt>=120 || progress.processed===progress.total){lastProgressAt=Date.now();show(pull ? 'loading' : 'saving');}
       }
     }
 

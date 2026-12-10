@@ -150,6 +150,19 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
   const markersKey = 'flow-account-baseline:' + prefix + user;
   const media = files(client, user, namespace, () => stopped);
   const successKey = 'flow-account-success:' + prefix + user;
+  const restoreNeededKey = 'flow-account-restore-needed:' + prefix + user;
+  function requireRestore() { try { localStorage.setItem(restoreNeededKey, '1'); } catch {} }
+  // A prior backup is not enough if the actual local records or referenced media are missing.
+  async function canStartFromDevice() {
+    try {
+      if (!lastSuccess() || localStorage.getItem(restoreNeededKey)) return false;
+      const baseline = markers();
+      if (!baseline.size) return false;
+      const local = await device.read();
+      if (device.incomplete?.(local)?.size) return false;
+      return [...baseline.keys()].every(key => local.has(key) || device.removal?.(key));
+    } catch { return false; }
+  }
   const semanticKey='flow-account-book-content:'+prefix+user;
   function semanticMarkers(){try{return new Map(Object.entries(JSON.parse(localStorage.getItem(semanticKey)||'{}')))}catch{return new Map()}}
   function semanticCheckpoint(map){localStorage.setItem(semanticKey,JSON.stringify(Object.fromEntries(map)))}
@@ -309,6 +322,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     let conflict = false, refresh = false;
 
     const incomplete = pull ? new Set() : (device.incomplete?.(local) || new Set());
+    if (incomplete.size) requireRestore();
     const isImage = key => key.startsWith('["genre-image"') || key.startsWith('["safe-image"');
     for (const key of [...keys].sort((a,b) => Number(isImage(b)) - Number(isImage(a)))) {
       if(resumed.has(key))continue;
@@ -349,7 +363,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
         else baseline.set(key, localMark);
         if(book&&localContent!==null)semantic.set(key,{wire:localMark,content:localContent});
       } else if ((missing && !removal) || localUnchanged) {
-        if (!pull || !allowRestore()) { refresh = true; continue; }
+        if (!pull || !allowRestore()) { refresh = true; requireRestore(); continue; }
         if(book&&serverMark!==null&&serverContent===null)throw Error('장르 북 서버 내용 검증 불일치');
         const restored = serverMark === null ? undefined : await media.unpack(current.payload.value);
         // Save missing records incrementally, so a later interruption does not discard downloaded photos.
@@ -451,7 +465,7 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
     if (document.visibilityState === 'visible') schedule();
   }
   function onStorage(event) {
-    if (event.key !== markersKey && !/^flow-account-(baseline|file|success|book-content):/.test(event.key || '')) onChange();
+    if (event.key !== markersKey && !/^flow-account-(baseline|file|success|book-content|restore-needed):/.test(event.key || '')) onChange();
   }
   window.addEventListener(changeEvent, onChange);
   window.addEventListener('online', schedule);
@@ -460,8 +474,20 @@ export function createAccountSync({ client, user, namespace, device, onStatus, o
 
   return {
     readConflicts, chooseConflict,
-    async start(canRestore) {
+    async start(canRestore, onReady = () => {}) {
+      if (await canStartFromDevice()) {
+        if (stopped) return;
+        // Returning devices open immediately; backup only, so no mounted editor can be overwritten.
+        // If the server has newer records, require a blocking restore on the next launch.
+        onReady();
+        await run(false);
+        return;
+      }
+      if (stopped) return;
       const status = await run(true, canRestore);
+      if (stopped) return;
+      if (status === 'saving') { try { localStorage.removeItem(restoreNeededKey); } catch {} }
+      else requireRestore();
       if (status !== 'pending') schedule();
     },
     stop() {

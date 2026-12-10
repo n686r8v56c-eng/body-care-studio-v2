@@ -18,25 +18,14 @@ export function useAccountSync(client, user, namespace, makeDevice) {
       }
     });
     syncRef.current=sync;
-    let restoring = true;
-    const pauseRestore = () => { restoring = false; };
-
     const showApp = () => {
       if (active) setState(previous => ({ ...previous, user, ready: true }));
     };
-    // Keep content editors unmounted until the initial restore attempt finishes.
-    // The loading screen reports progress; touching it must not cancel restoration.
-    const deadline = null;
-    function finishStartup() {
-      clearTimeout(deadline);
-      document.removeEventListener('pointerdown', pauseRestore, true);
-      document.removeEventListener('keydown', pauseRestore, true);
-      showApp();
-    }
-    sync.start(() => active && restoring).finally(finishStartup);
+    // The verified returning-device path releases the editor before backup. A real
+    // restoration still finishes before mounting editors, avoiding stale local writes.
+    sync.start(() => active, showApp).finally(showApp);
     return () => {
       active = false;
-      finishStartup();
       sync.stop();
       if(syncRef.current===sync)syncRef.current=null;
     };
